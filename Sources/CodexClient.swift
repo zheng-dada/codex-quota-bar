@@ -159,6 +159,18 @@ enum CodexClient {
         return response.outcome
     }
 
+    static func fetchTokenUsage(customPath: String? = nil, timeout: TimeInterval = 25) throws -> TokenUsage {
+        let connection = try RPCConnection(executable: CodexLocator.find(customPath: customPath))
+        defer { connection.stop() }
+        let deadline = Date().addingTimeInterval(timeout)
+        try initialize(connection, deadline: deadline)
+        let data = try connection.request(id: 2, method: "account/usage/read", deadline: deadline)
+        guard let usage = try? JSONDecoder().decode(TokenUsage.self, from: data) else {
+            throw QuotaError.invalidResponse
+        }
+        return usage
+    }
+
     static func fetch(customPath: String? = nil, timeout: TimeInterval = 25) throws -> QuotaSnapshot {
         let executable = try CodexLocator.find(customPath: customPath)
         let connection = try RPCConnection(executable: executable)

@@ -35,18 +35,29 @@ MainActor.assumeIsolated {
     check(size.height > 320 && size.height < 650, "SwiftUI reports full intrinsic content height")
 
     let statusText = StatusTextView()
-    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: store.showUsed)
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly)
     check(statusText.intrinsicContentSize.width > 60 && statusText.intrinsicContentSize.width < 220, "compact status text fits both percentages")
+    let steadyWidth = statusText.intrinsicContentSize.width
 
-    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: false, activity: RunActivity(activeCount: 1, currentRate: 38))
+    statusText.update(fiveHour: nil, weekly: nil, loadingQuota: true)
+    check(statusText.displayedLabels == ["…", "…"], "initial read supplies waiting indicators")
+    statusText.update(fiveHour: nil, weekly: nil, needsSync: true)
+    check(statusText.displayedLabels == ["—", "—"], "failed initial read clears waiting indicators")
+    check(statusText.intrinsicContentSize.width == steadyWidth, "sync warning stays within the fixed columns")
+
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, activity: RunActivity(activeCount: 1, currentRate: 38))
     check(statusText.displayedLabels == ["51%", "38t/s"], "running speed replaces weekly cell and preserves five-hour quota")
     check(statusText.intrinsicContentSize.width < 160, "running speed fits a compact two-cell menu bar")
-    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: false, activity: RunActivity(activeCount: 1))
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, activity: RunActivity(activeCount: 1))
     check(statusText.displayedLabels == ["51%", "…"], "running without a sample shows ellipsis")
-    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: false)
+    check(statusText.intrinsicContentSize.width == steadyWidth, "waiting for a rate does not move the menu item or its neighbors")
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly,
+                      activity: RunActivity(activeCount: 1, currentRate: 12_345))
+    check(statusText.intrinsicContentSize.width == steadyWidth, "first rate and longer samples share the weekly quota width")
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly)
     check(statusText.displayedLabels == ["51%", "85%"], "completion restores weekly percentage")
-    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: true, needsSync: true, activity: RunActivity(activeCount: 2, currentRate: 0.05))
-    check(statusText.displayedLabels == ["49%", "<0.1t/s"], "used mode and sync marker do not change the rate meaning")
+    statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, needsSync: true, activity: RunActivity(activeCount: 2, currentRate: 0.05))
+    check(statusText.displayedLabels == ["51%", "<0.1t/s"], "sync marker preserves remaining quota and the sampled rate")
 
     func luminance(_ color: NSColor) -> Double {
         let rgb = color.usingColorSpace(.sRGB)!
@@ -59,7 +70,7 @@ MainActor.assumeIsolated {
     for dark in [false, true] {
         for state in RunStatus.allCases {
             let text = luminance(state == .running ? .white : (dark ? .white : .black))
-            statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly, showUsed: false,
+            statusText.update(fiveHour: store.snapshot?.fiveHour, weekly: store.snapshot?.weekly,
                               activity: RunActivity(activeCount: state == .running ? 1 : 0, currentRate: 38, status: state))
             check(statusText.displayedStatus == state, "all six states reach the menu renderer")
             let fill = luminance(MenuStatusPalette.fill(state, dark: dark) ?? MenuStatusPalette.background(dark: dark))
@@ -94,7 +105,7 @@ MainActor.assumeIsolated {
             ("boundary", LimitWindow(usedPercent: 90, windowDurationMins: 300, resetsAt: nil), LimitWindow(usedPercent: 80, windowDurationMins: 10080, resetsAt: nil))
         ]
         for (sample, fiveHour, weekly) in samples {
-            statusText.update(fiveHour: fiveHour, weekly: weekly, showUsed: false)
+            statusText.update(fiveHour: fiveHour, weekly: weekly)
             for (name, appearanceName) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 let appearance = NSAppearance(named: appearanceName)!
                 statusText.appearance = appearance

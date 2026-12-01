@@ -30,6 +30,17 @@ for line in sys.stdin:
             response = {"id": request["id"], "error": {"code": -32602, "message": "Unexpected reset parameters"}}
     elif mode == "auth":
         response = {"id": request["id"], "error": {"code": -32001, "message": "401 authentication required"}}
+    elif request["method"] == "account/usage/read":
+        if mode == "usage-unsupported":
+            response = {"id": request["id"], "error": {"code": -32601, "message": "Method not found"}}
+        else:
+            result = {
+                "summary": {"lifetimeTokens": 3_000_000_000, "peakDailyTokens": 41500},
+                "dailyUsageBuckets": [{"startDate": "2026-11-21", "tokens": 41500}],
+            }
+            if mode == "usage-empty":
+                result = {"summary": {"lifetimeTokens": None, "peakDailyTokens": None}, "dailyUsageBuckets": None}
+            response = {"id": request["id"], "result": result}
     else:
         bucket = {
             "limitId": "codex",

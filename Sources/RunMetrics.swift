@@ -26,17 +26,56 @@ struct CompletedRun: Codable, Equatable {
 }
 
 struct ActiveRun: Equatable {
+    struct RateEstimate {
+        let tokensPerSecond: Double
+        let sampleSpan: TimeInterval
+        let expiresAt: Date
+    }
+
+    private struct OutputSample: Equatable {
+        let at: Date
+        let tokens: Int
+    }
+
+    private static let sampleLifetime: TimeInterval = 30
+
     let turnID: String
     let startedAt: Date?
     var lastEventAt: Date
     var outputTokens: Int?
+    private var outputSamples: [OutputSample] = []
 
-    func averageRate(at now: Date) -> Double? {
-        guard let startedAt else { return nil }
-        let elapsed = now.timeIntervalSince(startedAt)
-        guard let tokens = outputTokens, tokens > 0, elapsed > 0 else { return nil }
-        let rate = Double(tokens) / elapsed
-        return rate.isFinite ? rate : nil
+    init(turnID: String, startedAt: Date?, lastEventAt: Date) {
+        self.turnID = turnID
+        self.startedAt = startedAt
+        self.lastEventAt = lastEventAt
+    }
+
+    mutating func recordOutputSample(_ tokens: Int, at timestamp: Date?, startsNewSeries: Bool = false) {
+        if startsNewSeries { outputSamples.removeAll(keepingCapacity: true) }
+        guard let timestamp, startedAt.map({ timestamp >= $0 }) ?? true else { return }
+        if let latest = outputSamples.last {
+            guard timestamp >= latest.at else { return }
+            if tokens < latest.tokens {
+                outputSamples.removeAll(keepingCapacity: true)
+            } else if timestamp == latest.at {
+                outputSamples.removeLast()
+            }
+        }
+        if outputSamples.count == 2 { outputSamples.removeFirst() }
+        outputSamples.append(OutputSample(at: timestamp, tokens: tokens))
+    }
+
+    func recentRate(at now: Date) -> RateEstimate? {
+        guard outputSamples.count == 2 else { return nil }
+        let first = outputSamples[0]
+        let last = outputSamples[1]
+        let expiresAt = last.at.addingTimeInterval(Self.sampleLifetime)
+        guard last.at <= now, now < expiresAt else { return nil }
+        let span = last.at.timeIntervalSince(first.at)
+        let rate = Double(last.tokens - first.tokens) / span
+        guard rate.isFinite else { return nil }
+        return RateEstimate(tokensPerSecond: rate, sampleSpan: span, expiresAt: expiresAt)
     }
 }
 
@@ -81,6 +120,7 @@ struct RunOutcome: Equatable {
 struct RunActivity: Equatable {
     var activeCount = 0
     var currentRate: Double?
+    var rateSampleSpan: TimeInterval?
     var lastCompleted: CompletedRun?
     var notice: String?
     var status: RunStatus = .idle
@@ -89,15 +129,25 @@ struct RunActivity: Equatable {
     var menuLabel: String? { activeCount > 0 ? (currentRate.map { RunFormatting.rate($0, compact: true) } ?? "…") : nil }
     var displayStatus: RunStatus { activeCount > 0 ? .running : (notice != nil ? .unavailable : status) }
 
+    var rateTooltip: String {
+        guard let currentRate else { return "等待 Token 样本" }
+        let rate = "估算速率 \(RunFormatting.rate(currentRate))"
+        guard let rateSampleSpan else { return rate }
+        let span = rateSampleSpan.formatted(.number.precision(.fractionLength(0...3)))
+        return "\(rate) · 采样跨度 \(span) 秒"
+    }
+
     func hasSameDisplay(as other: RunActivity) -> Bool {
-        activeCount == other.activeCount && menuLabel == other.menuLabel && lastCompleted == other.lastCompleted && notice == other.notice && displayStatus == other.displayStatus
+        activeCount == other.activeCount && menuLabel == other.menuLabel && rateTooltip == other.rateTooltip
+            && lastCompleted == other.lastCompleted && notice == other.notice && displayStatus == other.displayStatus
     }
 }
 
 enum RunFormatting {
     static func rate(_ rate: Double?, compact: Bool = false) -> String {
-        guard let rate, rate.isFinite, rate > 0 else { return "—" }
+        guard let rate, rate.isFinite, rate >= 0 else { return "—" }
         let unit = compact ? "t/s" : " tok/s"
+        if rate == 0 { return "0\(unit)" }
         if rate < 0.1 { return "<0.1\(unit)" }
         if rate < 1 { return String(format: "%.1f", rate) + unit }
         if rate >= 1_000 { return String(format: "%.1fk", rate / 1_000) + unit }
@@ -220,6 +270,7 @@ final class RunLogParser {
             pendingUsage = (id, tokens)
             if active?.turnID == id {
                 active?.outputTokens = tokens
+                active?.recordOutputSample(tokens, at: timestamp, startsNewSeries: !explicitUsage)
                 explicitUsage = true
                 touch(timestamp)
             } else if let previous = lastCompleted, previous.turnID == id {
@@ -227,8 +278,10 @@ final class RunLogParser {
                                             outputTokens: tokens, firstTokenMilliseconds: previous.firstTokenMilliseconds)
             } else if active == nil, !hasLifecycle, let timestamp {
                 // A bounded tail may start after a long task's start record.
-                // Recognize activity, but never invent a start time or rate.
-                active = ActiveRun(turnID: id, startedAt: nil, lastEventAt: timestamp, outputTokens: tokens)
+                // Two actual samples are enough even when the start isn't in the tail.
+                active = ActiveRun(turnID: id, startedAt: nil, lastEventAt: timestamp)
+                active?.outputTokens = tokens
+                active?.recordOutputSample(tokens, at: timestamp)
                 lastStartedAt = timestamp
                 explicitUsage = true
             }
@@ -252,11 +305,14 @@ final class RunLogParser {
                   let total = info["total_token_usage"] as? [String: Any],
                   let tokens = count(total["output_tokens"]) else { return }
             threadOutput = tokens
+            guard !explicitUsage else { return }
+            // Differences between two in-turn samples don't require a pre-turn baseline.
+            active?.recordOutputSample(tokens, at: timestamp)
             // Legacy totals can reset during compaction. Never mistake the full
             // conversation's token count for the current turn's output.
-            if !explicitUsage, let baseline = turnBaseline, tokens >= baseline {
+            if let baseline = turnBaseline, tokens >= baseline {
                 active?.outputTokens = tokens - baseline
-            } else if !explicitUsage, let baseline = turnBaseline, tokens < baseline {
+            } else {
                 turnBaseline = nil
                 active?.outputTokens = nil
             }
@@ -613,8 +669,10 @@ final class RunMetricsMonitor {
         if !tails.isEmpty && dirty.count == tails.count { notice = "正在读取本机会话记录。" }
         let current = activeByID.values.max { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
         let status = RunStatus.resolve(activeCount: activeByID.count, notice: notice, outcome: latestOutcome, lastStartedAt: latestStart, now: now)
-        let activity = RunActivity(activeCount: activeByID.count, currentRate: current?.averageRate(at: now), lastCompleted: latest, notice: notice, status: status)
-        scheduleStateExpiry(status: status)
+        let estimate = current?.recentRate(at: now)
+        let activity = RunActivity(activeCount: activeByID.count, currentRate: estimate?.tokensPerSecond,
+                                   rateSampleSpan: estimate?.sampleSpan, lastCompleted: latest, notice: notice, status: status)
+        scheduleStateExpiry(status: status, rateExpiresAt: estimate?.expiresAt)
         configureTimer(active: !activeByID.isEmpty)
         if lastReport.map({ activity.hasSameDisplay(as: $0) }) != true {
             lastReport = activity
@@ -623,9 +681,9 @@ final class RunMetricsMonitor {
         }
     }
 
-    private func scheduleStateExpiry(status: RunStatus) {
+    private func scheduleStateExpiry(status: RunStatus, rateExpiresAt: Date?) {
         let deadline = (status == .completed || status == .cancelled)
-            ? latestOutcome?.at.addingTimeInterval(RunStatus.transientDuration) : nil
+            ? latestOutcome?.at.addingTimeInterval(RunStatus.transientDuration) : rateExpiresAt
         guard deadline != stateExpiryDate else { return }
         stateExpiry?.cancel(); stateExpiry = nil; stateExpiryDate = deadline
         guard let deadline else { return }

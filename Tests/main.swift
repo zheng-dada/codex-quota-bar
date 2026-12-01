@@ -74,6 +74,21 @@ let methods = try String(contentsOfFile: requestLog, encoding: .utf8).split(sepa
 check(methods == ["initialize", "initialized", "account/rateLimits/read"], "only quota requests, no thread or turn")
 unsetenv("CODEX_QUOTA_TEST_LOG")
 
+let usage = try CodexClient.fetchTokenUsage(customPath: fixture)
+check(usage.summary?.lifetimeTokens == 3_000_000_000 && usage.summary?.peakDailyTokens == 41500, "account token totals decode as full-size integers")
+check(usage.dailyUsageBuckets?.first?.startDate == "2026-11-21" && usage.dailyUsageBuckets?.first?.tokens == 41500,
+      "daily usage pairs the API date with its token count")
+setenv("CODEX_QUOTA_TEST_MODE", "usage-empty", 1)
+let emptyUsage = try CodexClient.fetchTokenUsage(customPath: fixture)
+check(emptyUsage.summary?.lifetimeTokens == nil && emptyUsage.dailyUsageBuckets == nil, "unavailable token metrics do not become zero")
+setenv("CODEX_QUOTA_TEST_MODE", "usage-unsupported", 1)
+do {
+    _ = try CodexClient.fetchTokenUsage(customPath: fixture)
+    check(false, "unsupported usage RPC cannot return fabricated data")
+} catch QuotaError.rpc(-32601, _) {
+    check(true, "unsupported Codex versions are distinguishable from empty usage")
+}
+
 for expected in [ResetCreditOutcome.reset, .alreadyRedeemed, .nothingToReset, .noCredit] {
     setenv("CODEX_QUOTA_TEST_MODE", "consume-\(expected.rawValue)", 1)
     let outcome = try CodexClient.consumeResetCredit(creditID: "test-credit", idempotencyKey: "test-retry-key", customPath: fixture)

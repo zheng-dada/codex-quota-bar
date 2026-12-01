@@ -85,6 +85,21 @@ struct RateLimitResponse: Decodable {
     }
 }
 
+struct TokenUsage: Decodable {
+    struct Summary: Decodable {
+        let lifetimeTokens: Int64?
+        let peakDailyTokens: Int64?
+    }
+
+    struct Day: Decodable {
+        let startDate: String
+        let tokens: Int64
+    }
+
+    let summary: Summary?
+    let dailyUsageBuckets: [Day]?
+}
+
 struct QuotaSnapshot {
     let bucket: RateLimitBucket
     let fetchedAt: Date
